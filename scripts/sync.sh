@@ -17,6 +17,8 @@ MAIN_REMOTE="${MAIN_REMOTE:-origin}"
 MAIN_BRANCH="${MAIN_BRANCH:-main}"
 DOCS_BRANCH="${DOCS_BRANCH:-adrian}"
 SYNC_MODE="${SYNC_MODE:-merge}"
+CODEGRAPH_INDEX="${CODEGRAPH_INDEX:-auto}"
+IGNORE_DIRS=(".codegraph" ".progress")
 
 DRY_RUN=0
 case "${1:-}" in
@@ -127,6 +129,55 @@ cleanup_backup_and_finish() {
   log "结束, 停在工作分支 $DOCS_BRANCH"
 }
 
+ensure_ignored() {
+  local name="$1"
+  local cur
+  cur="$(git branch --show-current)"
+  if [[ "$cur" == "$MAIN_BRANCH" ]]; then
+    git check-ignore -q --no-index "$name/" 2>/dev/null || \
+      warn "$name/ 未被 gitignore 覆盖, 但当前分支是 $MAIN_BRANCH(reset --hard 会抹掉它): 请在 $DOCS_BRANCH 的 .gitignore 里加 $name/"
+    return
+  fi
+  local -a paths=()
+  while IFS= read -r p; do paths+=("$p"); done < <(find . -type d -name "$name" -not -path './.git/*' 2>/dev/null)
+  (( ${#paths[@]} == 0 )) && paths=("$name")
+  local p missing=0
+  for p in "${paths[@]}"; do
+    git check-ignore -q --no-index "$p/" 2>/dev/null || missing=1
+  done
+  (( missing == 0 )) && return 0
+  p="${paths[0]}"
+  if [[ ! -e "$p" ]]; then
+    return
+  fi
+  local append_line
+  printf -v append_line "\n%s/" "$name"
+  printf '%s\n' "$append_line" >> "$PWD/.gitignore"
+  warn "$name/ 未被 gitignore 覆盖, 已在 $cur 的 .gitignore 追加 $name/(未提交)"
+}
+
+finalize_codegraph() {
+  [[ "$CODEGRAPH_INDEX" == "off" ]] && return
+  if (( DRY_RUN )); then
+    log "(dry-run) 跳过 gitignore 补齐与 codegraph 刷新"
+    return
+  fi
+  local d
+  for d in "${IGNORE_DIRS[@]}"; do
+    ensure_ignored "$d"
+  done
+  if ! command -v codegraph >/dev/null 2>&1; then
+    if [[ "$CODEGRAPH_INDEX" == "on" ]]; then die "CODEGRAPH_INDEX=on 但 PATH 上没有 codegraph"; fi
+    return
+  fi
+  run codegraph status
+  if [[ -d .codegraph ]]; then
+    run codegraph sync
+  else
+    run codegraph init -y
+  fi
+}
+
 ensure_upstream_remote() {
   if git remote get-url "$UPSTREAM_REMOTE" >/dev/null 2>&1; then
     log "remote '$UPSTREAM_REMOTE' 已存在: $(git remote get-url "$UPSTREAM_REMOTE")"
@@ -140,7 +191,7 @@ ensure_upstream_remote() {
 
 sync_main() {
   ensure_upstream_remote
-  run git fetch "$UPSTREAM_REMOTE" --prune
+  run git fetch --no-tags "$UPSTREAM_REMOTE" --prune
   run git fetch "$MAIN_REMOTE" --prune
   if (( DRY_RUN )); then
     log "(dry-run) 跳过 main 与上游比对/硬重置(需要真实 fetch 后的新 ref)"
@@ -235,6 +286,7 @@ main() {
   sync_work
   trap - EXIT
   cleanup_backup_and_finish
+  finalize_codegraph
   log "全部完成"
 }
 

@@ -33,6 +33,9 @@ build_fixture() { # $1 = fresh root
   git -C "$root/work" push -q origin refs/remotes/upstream/main:refs/heads/main
   git -C "$root/work" checkout -q -b adrian
   mkdir -p "$root/work/f" "$root/work/deep/nested/dir"
+  mkdir -p "$root/bin"
+  printf '#!/usr/bin/env bash\nexit 0\n' > "$root/bin/codegraph"
+  chmod +x "$root/bin/codegraph"
   echo a > "$root/work/f/a.txt"; git -C "$root/work" add f/a.txt; git -C "$root/work" commit -qm "own 1"
   echo b > "$root/work/f/b.txt"; git -C "$root/work" add f/b.txt; git -C "$root/work" commit -qm "own 2"
   echo w > "$root/work/f/wip.txt"; git -C "$root/work" add f/wip.txt; git -C "$root/work" commit -qm "own wip"
@@ -62,7 +65,7 @@ scenario() { # scenario <name> <mode> <fn>
   build_fixture "$root"
   (
     cd "$root/work"   # run from a subdirectory-capable stable cwd; script locates root itself
-    export UPSTREAM_URL="$root/up.git" WROOT="$root" MODE="$mode" SYNC_MODE="$mode" SCRIPT_PATH="$SCRIPT"
+    export PATH="$root/bin:$PATH" UPSTREAM_URL="$root/up.git" WROOT="$root" MODE="$mode" SYNC_MODE="$mode" SCRIPT_PATH="$SCRIPT"
     "$fn"
   ); rc=$?
   [[ $rc -ne 0 ]] && fail "$name [$mode] aborted rc=$rc"
@@ -184,12 +187,40 @@ S_DIEURL() {
   printf '%s' "$out" | grep -q 'UPSTREAM_URL\|上游地址' && pass "names UPSTREAM_URL" || fail "no var name"
 }
 
+# Requirement 13 / pitfall 21: tool dirs must end up ignored exactly once, even across reruns,
+# including when their contents are tracked (plain `git check-ignore` reports tracked paths as
+# unignored, which would re-append the rule on every run).
+S_IGNORE_IDEMPOTENT() {
+  advance_upstream "$WROOT"
+  mkdir -p "$WROOT/work/.codegraph" "$WROOT/work/docs/x/.progress"
+  echo db > "$WROOT/work/.codegraph/codegraph.db"
+  echo state > "$WROOT/work/docs/x/.progress/state.json"
+  git -C "$WROOT/work" add -A
+  git -C "$WROOT/work" commit -qm "tool dirs tracked"
+  git -C "$WROOT/work" push -q origin adrian
+
+  local out rc n
+  for n in 1 2 3; do
+    out="$(bash "$SCRIPT_PATH" 2>&1)"; rc=$?
+    [[ $rc -eq 0 ]] && pass "run $n exit 0" || { fail "run $n exit 0 (rc=$rc)"; printf '%s\n' "$out"; return; }
+  done
+  local cg prog
+  cg="$(grep -c '^\.codegraph/$' "$WROOT/work/.gitignore" 2>/dev/null || true)"
+  prog="$(grep -c '^\.progress/$' "$WROOT/work/.gitignore" 2>/dev/null || true)"
+  eq "$cg" "1" && pass ".codegraph/ appended once" || fail ".codegraph/ appended $cg times"
+  eq "$prog" "1" && pass ".progress/ appended once" || fail ".progress/ appended $prog times"
+  git -C "$WROOT/work" check-ignore -q --no-index .codegraph/ && pass ".codegraph ignored" || fail ".codegraph not ignored"
+  git -C "$WROOT/work" check-ignore -q --no-index docs/x/.progress/ && pass ".progress ignored" || fail ".progress not ignored"
+  eq "$(git -C "$WROOT/work" branch --show-current)" "adrian" && pass "ends on adrian" || fail "ends on $(git -C "$WROOT/work" branch --show-current)"
+}
+
 for mode in merge rebase; do
   scenario "dry-run zero side effects" "$mode" S_DRYRUN
   scenario "real sync success"         "$mode" S_SUCCESS
   scenario "pre-existing user stash"   "$mode" S_USERSTASH
   scenario "failure auto-recovery"     "$mode" S_FAILURE
   scenario "from third branch"         "$mode" S_FROMFEATURE
+  scenario "gitignore rules appended once" "$mode" S_IGNORE_IDEMPOTENT
 done
 scenario "die: empty upstream URL" merge S_DIEURL
 
