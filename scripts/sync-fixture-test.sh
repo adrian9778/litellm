@@ -167,6 +167,36 @@ S_FAILURE() {
   printf '%s' "$out" | grep -qE '恢复|backup|adrian' && pass "recovery message shown" || fail "no recovery message"
 }
 
+# Regression: the fork rejects the main push. An abort inside the main leg used to leave the
+# checkout on main because the recovery path only re-entered the work branch when it was already
+# checked out.
+S_MAINPUSHFAIL() {
+  advance_upstream "$WROOT"
+  local hook pre out rc
+  hook="$WROOT/fork.git/hooks/pre-receive"
+  printf '%s\n' \
+    '#!/usr/bin/env bash' \
+    'while read -r old new ref; do' \
+    '  if [ "$ref" = "refs/heads/main" ]; then' \
+    '    echo "fixture hook: main push rejected" >&2' \
+    '    exit 1' \
+    '  fi' \
+    'done' \
+    'exit 0' > "$hook"
+  chmod +x "$hook"
+  pre="$(git -C "$WROOT/work" rev-parse adrian)"
+  out="$(bash "$SCRIPT_PATH" 2>&1)"; rc=$?
+  [[ $rc -ne 0 ]] && pass "rejected main push exits non-zero" || { fail "rejected main push rc=0"; printf '%s\n' "$out"; return; }
+  eq "$(git -C "$WROOT/work" branch --show-current)" "adrian" && pass "ends on adrian" || fail "ends on $(git -C "$WROOT/work" branch --show-current)"
+  eq "$(git -C "$WROOT/work" rev-parse adrian)" "$pre" && pass "local adrian untouched" || fail "local adrian moved"
+  eq "$(git -C "$WROOT/fork.git" rev-parse adrian)" "$pre" && pass "fork adrian untouched" || fail "fork adrian moved"
+  check_not "work branch never entered alignment" git -C "$WROOT/work" show-ref --verify -q refs/heads/adrian-backup
+  [[ -f "$WROOT/work/f/wip.txt" ]] && pass "WIP restored" || fail "WIP not restored"
+  [[ -f "$WROOT/work/f/untracked.txt" ]] && pass "untracked restored" || fail "untracked lost"
+  eq "$(git -C "$WROOT/work" stash list | wc -l | tr -d ' ')" "0" && pass "stash cleared" || fail "stash left"
+  printf '%s' "$out" | grep -qiE 'push|origin' && pass "failure reports the push" || fail "no push failure reported"
+}
+
 S_FROMFEATURE() {
   advance_upstream "$WROOT"
   git -C "$WROOT/work" checkout -q -b feature
@@ -219,6 +249,7 @@ for mode in merge rebase; do
   scenario "real sync success"         "$mode" S_SUCCESS
   scenario "pre-existing user stash"   "$mode" S_USERSTASH
   scenario "failure auto-recovery"     "$mode" S_FAILURE
+  scenario "fork rejects main push"    "$mode" S_MAINPUSHFAIL
   scenario "from third branch"         "$mode" S_FROMFEATURE
   scenario "gitignore rules appended once" "$mode" S_IGNORE_IDEMPOTENT
 done

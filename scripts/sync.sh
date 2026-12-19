@@ -35,7 +35,6 @@ esac
 STASHED=0
 STASH_SHA=""
 BACKUP_BRANCH=""
-DOCS_BRANCH_FINAL=0
 
 log()  { printf '\033[1;34m[sync]\033[0m %s\n' "$*"; }
 warn() { printf '\033[1;33m[sync]\033[0m %s\n' "$*"; }
@@ -98,17 +97,11 @@ restore_on_failure() {
   trap - EXIT
   git rebase --abort >/dev/null 2>&1 || true
   git merge --abort >/dev/null 2>&1 || true
-  if (( DOCS_BRANCH_FINAL )) || [[ "$(git branch --show-current)" == "$DOCS_BRANCH" ]]; then
+  if git show-ref --verify -q "refs/heads/$DOCS_BRANCH"; then
     git checkout -f "$DOCS_BRANCH" >/dev/null 2>&1 || true
   fi
   if [[ -n "$BACKUP_BRANCH" ]] && git show-ref --verify -q "refs/heads/$BACKUP_BRANCH"; then
-    if [[ "$(git branch --show-current)" == "$DOCS_BRANCH" ]]; then
-      git reset --hard "$BACKUP_BRANCH" >/dev/null 2>&1 || true
-    else
-      git reset --hard >/dev/null 2>&1 || true
-      git branch -f "$DOCS_BRANCH" "$BACKUP_BRANCH" >/dev/null 2>&1 || true
-      git checkout -f "$DOCS_BRANCH" >/dev/null 2>&1 || true
-    fi
+    git reset --hard "$BACKUP_BRANCH" >/dev/null 2>&1 || true
   else
     git reset --hard >/dev/null 2>&1 || true
   fi
@@ -215,7 +208,6 @@ sync_main() {
 }
 
 sync_work() {
-  DOCS_BRANCH_FINAL=1
   if ! git show-ref --verify -q "refs/heads/$DOCS_BRANCH"; then
     if git ls-remote --exit-code --heads "$MAIN_REMOTE" "$DOCS_BRANCH" >/dev/null 2>&1; then
       run git checkout -b "$DOCS_BRANCH" "$MAIN_REMOTE/$DOCS_BRANCH"

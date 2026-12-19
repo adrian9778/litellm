@@ -55,3 +55,55 @@
 - 真实跑会在 fork（origin）上推 `main`（`--force-with-lease`，丢弃本地 main 相对上游的独有提交）与工作分支（merge 模式普通推、rebase 模式 `--force-with-lease`）。按铁律本轮**只在真实仓库跑 `--dry-run`**，未真实执行 push，是否跑由用户决定；跑前建议先 `--dry-run`。
 - 幂等重跑：新增 `:189` 的 `--is-ancestor` 早退后，工作分支已包含 main 时重跑不再重复建 merge commit / 重复 push（fixture 有 tree 逐字节一致断言）。
 - 测试脚本已入库：`scripts/sync-fixture-test.sh`（可复跑、离线、自带 fixture），不再只是 `/tmp` 临时件。
+
+---
+
+# 2026-12-18/19 真实同步落库 + 失败恢复回归修复
+
+## 结论
+
+1. **真实同步已执行完毕**（merge 模式）：fork 的 `main` 已严格对齐 `upstream/main`（`8e2c9bcec82`），工作分支 `adrian` 通过 merge 对齐到新 main，**8 个独有提交逐个保留、SHA 不变**，`origin/adrian` 已推到 `a8be64b9ae2`。真实执行过程本身踩到「工具调用超时把脚本中途打断」，遗留一条未还原的 auto-stash（见下遗留）。
+2. **修掉失败恢复的一个真 bug**：main 段（fetch/reset/push）中途失败时，脚本会**停在 `main` 分支**而不是回到工作分支 `adrian`。原因：`restore_on_failure` 里回到工作分支是有条件的（`DOCS_BRANCH_FINAL` 标志或「当前已经在工作分支」），而 main 段失败时两个条件都不成立。修法：失败恢复无条件先判定 `$DOCS_BRANCH` 这个本地分支存在，存在就 `checkout -f` 回去（`scripts/sync.sh:100-101`）。原先那段「不在工作分支就 `branch -f` 再把 backup 挪过去」的分支也随之删掉——`sync_work` 只在已经 checkout 到工作分支之后才会设 `BACKUP_BRANCH`，所以 backup 存在时必然已经在工作分支上，不需要两套路径。
+3. 该 bug 由新增的 fixture 场景「fork rejects main push」锁死：先跑成红（`FAIL ends on main`、`FAIL stash left`），修完转绿。
+4. `.gitignore` 里 `.progress/` 与 `.codegraph/` 两条规则**提交进 adrian**，脚本的 gitignore 守卫从此在正常情况下是空转（不再每次跑都往工作区塞未提交改动）。
+
+## 依据
+
+- 失败恢复新锚点：`scripts/sync.sh:96-116`（`restore_on_failure`），`:100` `if git show-ref --verify -q "refs/heads/$DOCS_BRANCH"`，`:101` `git checkout -f "$DOCS_BRANCH"`；`:103-105` backup 存在则 `reset --hard "$BACKUP_BRANCH"`；`:110` 最后才 `restore_one_stash`（顺序仍是「清中间态 → 复原分支 → 弹本次 stash」，坑 9）。旧版 `DOCS_BRANCH_FINAL` 变量已删除（grep 全仓只剩开发备注里的历史提及）。
+- 新回归场景：`scripts/sync-fixture-test.sh` 的 `S_MAINPUSHFAIL`（约 `:170`）。做法是在 fixture 的 fork bare 仓装一条 `pre-receive` 钩子，只拒 `refs/heads/main`、放过 `refs/heads/adrian`，于是脚本在 main 段 push 处失败、且失败点**在** `sync_work` 之前。断言：退出码非 0、**停在 adrian**、本地 `adrian` 与 fork 上的 `adrian` 都纹丝不动、`adrian-backup` 没被创建（证明工作分支根本没进入对齐阶段）、WIP 与未跟踪文件回到工作区、stash 清空。钩子必须用 `while read -r old new ref` 逐行读 stdin 再精确比 `$ref`，早先用 `grep -q "[[:space:]]refs/heads/main$"` 的写法判不准。
+- 红→绿实测记录：修复前 `bash scripts/sync-fixture-test.sh scripts/sync.sh` = `113 passed, 4 failed`（merge/rebase 各 2 条 FAIL，均为 `ends on main` 与 `stash left`）；修复后 = `117 passed, 0 failed`（merge 与 rebase 两种模式全跑）。日志 `/tmp/red_run.log`、`/tmp/green_run.log`。
+- 真实仓库状态核对（只读取证）：`git merge-base --is-ancestor main adrian` 为真；`git rev-list --count main..adrian` = 8；`main` 与 `upstream/main` 同为 `8e2c9bcec82`；`adrian` 与 `origin/adrian` 同为 `a8be64b9ae2`。真实仓库只读冒烟：从 `litellm/proxy` 子目录跑 `--dry-run`，退出码 0，HEAD / `show-ref` / stash 条数 / remote 列表前后零变化，输出末行「结束, 停在工作分支 adrian」。
+- 脚本与测试在 disk 与 HEAD 之间除本轮改动外无差异（`git diff --stat HEAD -- scripts/sync.sh` 空）。
+
+## 真实同步流程图（本轮实际发生的路径）
+
+```mermaid
+flowchart TD
+  A[scripts/sync.sh 从任意子目录启动] --> B[定位仓库根 + 记录起始分支]
+  B --> C[stash 未提交改动 含未跟踪, 记 STASH_SHA]
+  C --> D[fetch upstream --no-tags --prune]
+  D --> E{main == upstream/main ?}
+  E -- 否 --> F[checkout main + reset --hard upstream/main]
+  E -- 是 --> G[跳过 reset]
+  F --> H[push --force-with-lease origin main]
+  G --> H
+  H -- 失败 --> X[restore_on_failure]
+  X --> X1[checkout -f adrian 无条件]
+  X1 --> X2[有 backup 则 reset --hard backup]
+  X2 --> X3[按 SHA 只弹本次 auto-stash]
+  X3 --> Z[停在 adrian, 沿用原退出码退出]
+  H -- 成功 --> I[checkout adrian + 与 origin/adrian 一致性预检]
+  I --> J{main 已是 adrian 的祖先?}
+  J -- 是 --> K[幂等早退, 不重复 merge]
+  J -- 否 --> L[建 adrian-backup + merge main --no-edit]
+  L --> M[普通 push origin adrian]
+  M --> N[删 backup + 弹本次 stash]
+  N --> O[gitignore 守卫 + codegraph sync/init]
+```
+
+## 影响 / 遗留
+
+- `git stash list` 里 `stash@{0}: On adrian: sync.sh auto-stash 2026-12-18 20:59:25` 是**真实同步被工具超时打断时遗留的脚本 auto-stash**（内容 = 当时 `.gitignore` 追加的 `.progress/` 与未跟踪的 `.codegraph/.gitignore`）。这两项目前工作区里都已存在且已提交，所以它已冗余。脚本按设计永不删别人的 stash（坑 14），要清需人工 `git stash drop 'stash@{0}'`。`stash@{1}` 是用户在 `litellm_source_reader_docs` 上的自有 WIP，**不要动**。
+- 真实执行注意：`bash scripts/sync.sh` 单次可能超过工具默认超时（真实一次超过 600s，主要耗在 upstream fetch 与 codegraph 刷新）。下次跑用后台任务方式，或先 `--dry-run` 看计划。超时打断的后果就是上面那条遗留 stash，工作分支本身不会被破坏（本轮修复后连分支停留位置也修好了）。
+- `.codegraph/.gitignore` 是 codegraph 自己生成的（内容 `*` + `!.gitignore`），本轮 `.gitignore` 追加 `.codegraph/` 后它整体被忽略、不会入库。若希望保留 codegraph 那份说明文件，需从根 `.gitignore` 改成 `.codegraph/*` + `!.codegraph/.gitignore`，本轮按「本地工具目录不入库」处理，未做该细化。
+- 上一节里的行号锚点（`:99` `DOCS_BRANCH_FINAL`、`:189`、`:208-211`、`:215`）指 2026-11-25 那一版的行号，本轮之后已位移，现行号见本文「新锚点」。
